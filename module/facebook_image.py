@@ -525,15 +525,13 @@ def _extract_post_data(
     mobile_images = _dedupe_images(mobile_images)
     overlay = _extract_extra_images(soup)
     images = mobile_images
-    has_gallery_signal = _has_visible_gallery(soup)
 
     if desktop_html:
         desktop_soup = _parse_soup(desktop_html)
         if not overlay:
             overlay = _extract_extra_images(desktop_soup)
-        has_gallery_signal = has_gallery_signal or _has_visible_gallery(desktop_soup)
 
-        if len(mobile_images) <= 1 and has_gallery_signal:
+        if len(mobile_images) <= 1:
             desktop_images, total_image_count = _collect_post_images_from_html(
                 desktop_html,
                 soup=desktop_soup,
