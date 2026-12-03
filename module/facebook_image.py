@@ -504,6 +504,74 @@ def _merge_image_lists(*image_lists: List[str]) -> List[str]:
     return _dedupe_images(merged)
 
 
+def _find_post_node(data: object) -> Optional[dict]:
+    if isinstance(data, dict):
+        node = data.get("node_v2")
+        if isinstance(node, dict) and "attachments" in node:
+            return node
+        children = list(data.values())
+    elif isinstance(data, list):
+        children = data
+    else:
+        return None
+    for child in children:
+        found = _find_post_node(child)
+        if found:
+            return found
+    return None
+
+
+def _attachment_photos(story: dict) -> tuple[List[str], int]:
+    """Return (image URLs, total photo count) of one story's own attachments."""
+    images: List[str] = []
+    total = 0
+    for item in story.get("attachments") or []:
+        attachment = (item.get("styles") or {}).get("attachment") or {}
+        album = attachment.get("all_subattachments") or {}
+        nodes = album.get("nodes") or [attachment]
+        found: List[str] = []
+        for node in nodes:
+            media = node.get("media") or {}
+            if media.get("__typename") != "Photo":
+                continue
+            # Albums carry the full size in viewer_image; single photos only in photo_image.
+            for key in ("viewer_image", "photo_image", "image"):
+                uri = (media.get(key) or {}).get("uri")
+                if uri:
+                    found.append(uri)
+                    break
+        images.extend(found)
+        # The page lists only the first few album photos; "count" is the real total.
+        total += max(album.get("count") or 0, len(found))
+    return images, total
+
+
+def _extract_attached_images(desktop_html: str) -> Optional[tuple[List[str], int]]:
+    """
+    Photos attached to the linked post itself, read from the embedded JSON.
+
+    The same page also embeds other posts (e.g. the author's recent posts), so
+    scanning the whole page for image URLs picks those up too.
+    Returns None when the post's data is not found in the page.
+    """
+    for blob in re.findall(
+        r'<script type="application/json"[^>]*>(.*?)</script>', desktop_html, re.S
+    ):
+        if '"node_v2"' not in blob:
+            continue
+        try:
+            node = _find_post_node(json.loads(blob))
+        except json.JSONDecodeError:
+            continue
+        if not node:
+            continue
+        images, total = _attachment_photos(node)
+        if not images and node.get("attached_story"):
+            images, total = _attachment_photos(node["attached_story"])
+        return images, total
+    return None
+
+
 def _extract_post_data(
     soup: BeautifulSoup,
     html_content: str,
@@ -525,8 +593,16 @@ def _extract_post_data(
     mobile_images = _dedupe_images(mobile_images)
     overlay = _extract_extra_images(soup)
     images = mobile_images
+    attached = _extract_attached_images(desktop_html) if desktop_html else None
+    total_attached = 0
 
-    if desktop_html:
+    if attached is not None:
+        attached_images, total_attached = attached
+        if attached_images:
+            images = _dedupe_images(attached_images)
+        # Any "+N" badge elsewhere in the page is not about this post.
+        overlay = None
+    elif desktop_html:
         desktop_soup = _parse_soup(desktop_html)
         if not overlay:
             overlay = _extract_extra_images(desktop_soup)
@@ -548,7 +624,9 @@ def _extract_post_data(
         "profile_pic_url": _extract_profile_pic(soup),
         "description": _resolve_description(og_desc, desktop_html),
         "images": images[:shown_count],
-        "extra_images": _remaining_image_count(overlay, len(images), shown_count),
+        "extra_images": _remaining_image_count(
+            overlay, max(len(images), total_attached), shown_count
+        ),
     }
 
 
