@@ -47,5 +47,20 @@ class AttachedImagesTest(unittest.TestCase):
         self.assertEqual(extract({"attachments": []})["images"], [])
 
 
+class AlbumPageTest(unittest.TestCase):
+    def test_reads_album_photos_in_order(self):
+        edges = [{"node": {"image": {"uri": f"https://scontent.example/{i}_1_n.jpg"}}} for i in range(3)]
+        blob = json.dumps({"data": {"album": {"media": {"edges": edges}}}})
+        html = f'<script type="application/json">{blob}</script>'
+        self.assertEqual(f._extract_album_page_images(html),
+                         [e["node"]["image"]["uri"] for e in edges])
+
+    def test_token_must_be_a_post_album(self):
+        def token(value):
+            return f._album_token(page({"attachments": [{"styles": {"attachment": {"mediaset_token": value}}}]}))
+        self.assertEqual(token("pcb.123"), "pcb.123")
+        self.assertIsNone(token("pcb.123&x=1"))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -5,6 +5,7 @@ import json
 import logging
 from logging import Logger
 import aiohttp
+import aiosqlite
 import os
 from urllib.parse import urlparse
 import time
@@ -12,6 +13,17 @@ import discord
 
 from module.facebook_image import FACEBOOK_CDN_HEADERS, get_facebook_post_image, _is_login_walled
 from .component_v2 import ComponentV2Builder
+from .image_store import (
+    FILES_PER_MESSAGE,
+    cached_url,
+    file_key,
+    image_form,
+    max_images,
+    post_key,
+    remember,
+    storage_channel_id,
+    upload_to_storage,
+)
 
 logger: Logger = logging.getLogger("discord")
 
@@ -169,12 +181,95 @@ async def send_facebook_video(
         )
         return False, resp.status, error_msg
 
+async def _prepare_images(
+    session: aiohttp.ClientSession,
+    db: aiosqlite.Connection,
+    headers: dict[str, str],
+    post: str,
+    image_urls: list[str],
+) -> tuple[list[str | None], list[tuple[str, bytes]], dict[int, str]]:
+    """Decides where each gallery image comes from.
+
+    A cached Discord URL is reused. Otherwise the first 10 positions are attached
+    to the reply and later ones are hosted in the storage channel.
+
+    Returns the gallery URL per position (None if unavailable), the files to
+    attach, and {position: cache file key} for the attached ones.
+    """
+    gallery_urls: list[str | None] = [None] * len(image_urls)
+    attached: list[tuple[str, bytes]] = []
+    attached_keys: dict[int, str] = {}
+    stored: list[tuple[int, str, tuple[str, bytes]]] = []
+    reused = 0
+
+    for i, url in enumerate(image_urls):
+        key = file_key(html.unescape(url).strip())
+        if cached := await cached_url(db, session, post, key):
+            gallery_urls[i] = cached
+            reused += 1
+            continue
+        image_bytes, filename = await download_image(session, url, FACEBOOK_CDN_HEADERS)
+        if not image_bytes or not filename:
+            continue
+        file = (f"{i}_{filename}", image_bytes)
+        if i < FILES_PER_MESSAGE:
+            attached.append(file)
+            attached_keys[i] = key
+            gallery_urls[i] = f"attachment://{file[0]}"
+        else:
+            stored.append((i, key, file))
+
+    channel_id = storage_channel_id()
+    if stored and channel_id:
+        urls = await upload_to_storage(session, headers, channel_id, [f for _, _, f in stored])
+        for (i, key, _), url in zip(stored, urls):
+            if url:
+                gallery_urls[i] = url
+                await remember(db, post, key, url)
+
+    if image_urls:
+        logger.info("Facebook images: reused=%s of %s", reused, len(image_urls))
+    return gallery_urls, attached, attached_keys
+
+
+async def _remember_attachments(
+    response: aiohttp.ClientResponse,
+    db: aiosqlite.Connection,
+    post: str,
+    gallery_urls: list[str | None],
+    attached_keys: dict[int, str],
+) -> None:
+    """Caches the CDN URLs Discord assigned to the attached images.
+
+    Never raises: the reply is already delivered.
+    """
+    try:
+        message = await response.json()
+        shown_urls = [
+            item["media"]["url"]
+            for container in message["components"]
+            for component in container.get("components", [])
+            if component["type"] == 12
+            for item in component["items"]
+        ]
+        positions = [i for i, url in enumerate(gallery_urls) if url]
+        if len(positions) != len(shown_urls):
+            logger.warning("Unexpected gallery in Discord response, not caching")
+            return
+        for i, url in zip(positions, shown_urls):
+            if i in attached_keys:
+                await remember(db, post, attached_keys[i], url)
+    except Exception:
+        logger.warning("Could not cache attached images", exc_info=True)
+
+
 async def send_facebook_image(
     discord_bot_token: str, 
     message: discord.Message,
     reply_message: discord.Message,
     session: aiohttp.ClientSession, 
-    facebook_url: str
+    facebook_url: str,
+    db: aiosqlite.Connection,
 ) -> tuple[bool, int, str]:
     """Sends a Facebook image post as a message in Discord using the Discord API.
 
@@ -198,8 +293,9 @@ async def send_facebook_image(
     max_retrys = 3
     current_retrys = 0
     post_data = None
+    image_limit = max_images()
     while post_data is None and current_retrys < max_retrys:
-        post_data = await get_facebook_post_image(facebook_url)
+        post_data = await get_facebook_post_image(facebook_url, image_limit)
         if post_data is None:
             current_retrys += 1
             logger.warning(
@@ -229,26 +325,23 @@ async def send_facebook_image(
         header_text = f"{title_text}\n-# {author_text}"
     description_text = _truncate_description_for_discord(header_text, post_data.get('description'))
     image_urls = post_data.get("images") or []
-    downloaded_files = []
-
-    if image_urls:
-        for i, url in enumerate(image_urls):
-            image_bytes, filename = await download_image(session, url, FACEBOOK_CDN_HEADERS)
-            if image_bytes and filename:
-                unique_filename = f"{i}_{filename}"
-                downloaded_files.append((unique_filename, image_bytes))
-
-        if not downloaded_files:
-            logger.error(
-                "Facebook image download failed: url=%s image_urls=%s",
-                facebook_url,
-                len(image_urls),
-            )
-            return False, 400, "Failed to download any images."
+    post = post_key(facebook_url)
+    gallery_urls, downloaded_files, new_files = await _prepare_images(
+        session, db, headers, post, image_urls
+    )
+    if image_urls and not any(gallery_urls):
+        logger.error(
+            "Facebook image download failed: url=%s image_urls=%s",
+            facebook_url,
+            len(image_urls),
+        )
+        return False, 400, "Failed to download any images."
+    shown_urls = [url for url in gallery_urls if url]
 
     logger.info(
-        "Sending Facebook image post: url=%s images=%s desc_len=%s total_text=%s",
+        "Sending Facebook image post: url=%s images=%s attached=%s desc_len=%s total_text=%s",
         facebook_url,
+        len(shown_urls),
         len(downloaded_files),
         len(description_text),
         len(header_text) + len(description_text),
@@ -262,25 +355,32 @@ async def send_facebook_image(
         container.text(f"-# {author_text}")
     container.text(description_text)
 
-    if downloaded_files:
+    if shown_urls:
         container.separator()
 
-        gallery = container.gallery()
-        for filename, _ in downloaded_files:
-            gallery.media(f"attachment://{filename}")
-        gallery.end_gallery()
+        for start in range(0, len(shown_urls), FILES_PER_MESSAGE):
+            gallery = container.gallery()
+            for url in shown_urls[start:start + FILES_PER_MESSAGE]:
+                # Discord re-signs its CDN links when they are sent without the
+                # signature; attachment:// names have no query to strip.
+                gallery.media(url.split("?")[0])
+            gallery.end_gallery()
 
-    remaining_images = post_data.get("extra_images") or 0
+    # Images that could not be shown are still counted on the button.
+    remaining_images = (post_data.get("extra_images") or 0) + len(image_urls) - len(shown_urls)
+    action_row = container.action_row()
     if remaining_images > 0:
         image_word = "image" if remaining_images == 1 else "images"
-        button_label = f"And more {remaining_images} {image_word} on Facebook"
-    else:
-        button_label = "View on Facebook"
-
-    action_row = container.action_row()
+        # A label only: disabled, so it never sends an interaction.
+        action_row.button(
+            style=2,
+            label=f"And more {remaining_images} {image_word}",
+            custom_id="facebook_more_images",
+            disabled=True,
+        )
     action_row.button(
         style=5,
-        label=button_label,
+        label="View on Facebook",
         url=facebook_url
     )
     action_row.end_action_row()
@@ -292,24 +392,11 @@ async def send_facebook_image(
     payload["allowed_mentions"] = NO_MENTIONS_PAYLOAD
 
     if downloaded_files:
-        form_data = aiohttp.FormData()
-
-        form_data.add_field(
-            'payload_json',
-            json.dumps(payload),
-            content_type='application/json'
-        )
-
-        for i, (filename, image_bytes) in enumerate(downloaded_files):
-            form_data.add_field(
-                f'files[{i}]',
-                image_bytes,
-                filename=filename,
-                content_type='image/jpeg'
-            )
+        form_data = image_form(payload, downloaded_files)
 
         async with session.patch(request_url, data=form_data, headers=headers) as resp:
             if resp.status in [200, 201]:
+                await _remember_attachments(resp, db, post, gallery_urls, new_files)
                 return True, resp.status, ""
             error_msg = await resp.text()
             logger.error(
@@ -329,7 +416,7 @@ async def send_facebook_image(
             return True, resp.status, ""
         error_msg = await resp.text()
         logger.error(
-            "Discord API rejected Facebook text post: status=%s url=%s response=%s",
+            "Discord API rejected Facebook post: status=%s url=%s response=%s",
             resp.status,
             facebook_url,
             error_msg[:500],

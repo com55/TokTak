@@ -24,6 +24,7 @@ from module.send_component_v2 import (
     send_facebook_image,
 )
 from module.utils import json_append
+from module.image_store import create_table as create_image_cache_table
 
 # Setup discord logging
 logger: Logger = logging.getLogger(name='discord')
@@ -50,6 +51,7 @@ class Bot(commands.Bot):
     async def setup_hook(self) -> None:
         self.aiohttp_session = aiohttp.ClientSession()
         self.db = await aiosqlite.connect(database=db_path)
+        await create_image_cache_table(self.db)
     
     async def close(self) -> None:
         if self.aiohttp_session:
@@ -419,7 +421,7 @@ async def send_reply(message: discord.Message, url: str) -> None:
                 )
             else:
                 success, status, error_msg = await send_facebook_image(
-                    TOKEN, message, placeholder, bot.aiohttp_session, url
+                    TOKEN, message, placeholder, bot.aiohttp_session, url, bot.db
                 )
             if success:
                 await message.edit(suppress=True)

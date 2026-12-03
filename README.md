@@ -16,6 +16,10 @@ pip install -r requirements.txt
 3. สร้างไฟล์ `.env` และใส่โทเคนของบอท:
 ```
 TOKEN=your_discord_bot_token
+# ไม่บังคับ: จำนวนรูปสูงสุดต่อโพสต์ Facebook (ค่าเริ่มต้น 10, สูงสุด 24)
+FACEBOOK_MAX_IMAGES=10
+# ต้องตั้งเมื่อใช้มากกว่า 10 รูป: ลิงก์ช่อง (Copy Link) หรือ Channel ID สำหรับฝากรูปส่วนเกิน
+IMAGE_STORAGE_CHANNEL=
 ```
 
 4. รันบอท:

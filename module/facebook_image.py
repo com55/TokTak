@@ -1,3 +1,4 @@
+import asyncio
 import html
 import json
 import re
@@ -7,6 +8,8 @@ import aiohttp
 from bs4 import BeautifulSoup
 
 from .utils import json_append
+
+DEFAULT_MAX_IMAGES = 10
 
 MOBILE_USER_AGENT = (
     "Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) "
@@ -546,6 +549,30 @@ def _attachment_photos(story: dict) -> tuple[List[str], int]:
     return images, total
 
 
+def _json_blobs(page_html: str, marker: str):
+    for blob in re.findall(
+        r'<script type="application/json"[^>]*>(.*?)</script>', page_html, re.S
+    ):
+        if marker not in blob:
+            continue
+        try:
+            yield json.loads(blob)
+        except json.JSONDecodeError:
+            continue
+
+
+def _extract_post_story(desktop_html: str) -> Optional[dict]:
+    """The linked post's own story, or the shared story when it holds the photos."""
+    for data in _json_blobs(desktop_html, '"node_v2"'):
+        node = _find_post_node(data)
+        if not node:
+            continue
+        if not _attachment_photos(node)[0] and node.get("attached_story"):
+            return node["attached_story"]
+        return node
+    return None
+
+
 def _extract_attached_images(desktop_html: str) -> Optional[tuple[List[str], int]]:
     """
     Photos attached to the linked post itself, read from the embedded JSON.
@@ -554,28 +581,82 @@ def _extract_attached_images(desktop_html: str) -> Optional[tuple[List[str], int
     scanning the whole page for image URLs picks those up too.
     Returns None when the post's data is not found in the page.
     """
-    for blob in re.findall(
-        r'<script type="application/json"[^>]*>(.*?)</script>', desktop_html, re.S
-    ):
-        if '"node_v2"' not in blob:
-            continue
-        try:
-            node = _find_post_node(json.loads(blob))
-        except json.JSONDecodeError:
-            continue
-        if not node:
-            continue
-        images, total = _attachment_photos(node)
-        if not images and node.get("attached_story"):
-            images, total = _attachment_photos(node["attached_story"])
-        return images, total
+    story = _extract_post_story(desktop_html)
+    return None if story is None else _attachment_photos(story)
+
+
+def _album_token(desktop_html: str) -> Optional[str]:
+    story = _extract_post_story(desktop_html) or {}
+    for item in story.get("attachments") or []:
+        token = ((item.get("styles") or {}).get("attachment") or {}).get("mediaset_token")
+        if token and re.fullmatch(r"pcb\.\d+", token):
+            return token
     return None
+
+
+def _find_album_edges(data: object) -> Optional[list]:
+    if isinstance(data, dict):
+        album = data.get("album")
+        if isinstance(album, dict):
+            edges = (album.get("media") or {}).get("edges")
+            if edges:
+                return edges
+        children = list(data.values())
+    elif isinstance(data, list):
+        children = data
+    else:
+        return None
+    for child in children:
+        found = _find_album_edges(child)
+        if found:
+            return found
+    return None
+
+
+def _extract_album_page_images(album_html: str) -> List[str]:
+    """Photos of a post's album page, in album order (the first page only)."""
+    for data in _json_blobs(album_html, '"album"'):
+        edges = _find_album_edges(data)
+        if edges:
+            uris = (((edge.get("node") or {}).get("image") or {}).get("uri") for edge in edges)
+            return [uri for uri in uris if uri]
+    return []
+
+
+async def _add_album_images(
+    session: aiohttp.ClientSession,
+    result: dict,
+    desktop_html: str,
+    max_images: int = DEFAULT_MAX_IMAGES,
+) -> None:
+    """The post page lists only a few album photos; get more from the album page."""
+    images = result["images"]
+    total = len(images) + (result["extra_images"] or 0)
+    wanted = min(total, max_images)
+    token = _album_token(desktop_html)
+    if len(images) >= wanted or not token:
+        return
+
+    try:
+        status, album_html = await _fetch_html(
+            session,
+            f"https://www.facebook.com/media/set/?set={token}&type=1",
+            DESKTOP_HEADERS,
+        )
+    except (aiohttp.ClientError, asyncio.TimeoutError):
+        return
+    if status != 200:
+        return
+
+    result["images"] = _merge_image_lists(images, _extract_album_page_images(album_html))[:wanted]
+    result["extra_images"] = (total - len(result["images"])) or None
 
 
 def _extract_post_data(
     soup: BeautifulSoup,
     html_content: str,
     desktop_html: Optional[str] = None,
+    max_images: int = DEFAULT_MAX_IMAGES,
 ) -> Dict[str, Union[str, List[str], None]]:
     og_image = _meta_content(soup, "og:image")
     og_title = _meta_content(soup, "og:title")
@@ -616,7 +697,7 @@ def _extract_post_data(
             if overlay or total_image_count > 1:
                 images = desktop_images if desktop_images else mobile_images
 
-    shown_count = 5
+    shown_count = max_images if attached and attached[0] else min(5, max_images)
     post_owner, post_author = _resolve_post_metadata(og_title, og_desc, desktop_html)
     return {
         "post_owner": post_owner,
@@ -625,7 +706,9 @@ def _extract_post_data(
         "description": _resolve_description(og_desc, desktop_html),
         "images": images[:shown_count],
         "extra_images": _remaining_image_count(
-            overlay, max(len(images), total_attached), shown_count
+            overlay,
+            max(len(images), total_attached),
+            len(images[:shown_count]) if total_attached else shown_count,
         ),
     }
 
@@ -646,7 +729,10 @@ FACEBOOK_CDN_HEADERS = {
 }
 
 
-async def get_facebook_post_image(url: str) -> Optional[Dict[str, Union[str, List[str], None]]]:
+async def get_facebook_post_image(
+    url: str,
+    max_images: int = DEFAULT_MAX_IMAGES,
+) -> Optional[Dict[str, Union[str, List[str], None]]]:
     """
     Scrapes image and post information from a Facebook post URL.
 
@@ -661,7 +747,7 @@ async def get_facebook_post_image(url: str) -> Optional[Dict[str, Union[str, Lis
         desktop_status, desktop_html = await _fetch_html(session, url, DESKTOP_HEADERS)
         desktop_for_text = desktop_html if desktop_status == 200 else None
 
-        result = _extract_post_data(mobile_soup, mobile_html, desktop_for_text)
+        result = _extract_post_data(mobile_soup, mobile_html, desktop_for_text, max_images)
 
         og_title = _meta_content(mobile_soup, "og:title")
         og_desc = _meta_content(mobile_soup, "og:description")
@@ -694,4 +780,6 @@ async def get_facebook_post_image(url: str) -> Optional[Dict[str, Union[str, Lis
         )
         if login_walled:
             return None
+        if desktop_for_text:
+            await _add_album_images(session, result, desktop_for_text, max_images)
         return result if (result["images"] or result.get("description") or result.get("post_owner")) else None
