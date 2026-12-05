@@ -573,18 +573,6 @@ def _extract_post_story(desktop_html: str) -> Optional[dict]:
     return None
 
 
-def _extract_attached_images(desktop_html: str) -> Optional[tuple[List[str], int]]:
-    """
-    Photos attached to the linked post itself, read from the embedded JSON.
-
-    The same page also embeds other posts (e.g. the author's recent posts), so
-    scanning the whole page for image URLs picks those up too.
-    Returns None when the post's data is not found in the page.
-    """
-    story = _extract_post_story(desktop_html)
-    return None if story is None else _attachment_photos(story)
-
-
 def _album_token(desktop_html: str) -> Optional[str]:
     story = _extract_post_story(desktop_html) or {}
     for item in story.get("attachments") or []:
@@ -674,12 +662,14 @@ def _extract_post_data(
     mobile_images = _dedupe_images(mobile_images)
     overlay = _extract_extra_images(soup)
     images = mobile_images
-    attached = _extract_attached_images(desktop_html) if desktop_html else None
+    story = _extract_post_story(desktop_html) if desktop_html else None
+    attached = None if story is None else _attachment_photos(story)
     total_attached = 0
 
     if attached is not None:
         attached_images, total_attached = attached
-        if attached_images:
+        # With no attachment at all, og:image is the group or page picture.
+        if attached_images or not story.get("attachments"):
             images = _dedupe_images(attached_images)
         # Any "+N" badge elsewhere in the page is not about this post.
         overlay = None

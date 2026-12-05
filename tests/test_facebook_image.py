@@ -20,8 +20,10 @@ def single(name):
     return {"styles": {"attachment": {"media": photo(name, "photo_image")}}}
 
 
-def extract(node):
-    return f._extract_post_data(f._parse_soup("<html></html>"), "<html></html>", page(node))
+def extract(node, og_image=None):
+    meta = f'<meta property="og:image" content="{og_image}">' if og_image else ""
+    mobile = f"<html><head>{meta}</head></html>"
+    return f._extract_post_data(f._parse_soup(mobile), mobile, page(node))
 
 
 class AttachedImagesTest(unittest.TestCase):
@@ -45,6 +47,11 @@ class AttachedImagesTest(unittest.TestCase):
 
     def test_text_only_post_has_no_images(self):
         self.assertEqual(extract({"attachments": []})["images"], [])
+
+    def test_text_only_post_ignores_preview_image(self):
+        # Facebook fills og:image with the group or page picture in this case.
+        cover = "https://scontent.example/v/t39.1-6/999_1_n.jpg"
+        self.assertEqual(extract({"attachments": []}, og_image=cover)["images"], [])
 
 
 class AlbumPageTest(unittest.TestCase):
