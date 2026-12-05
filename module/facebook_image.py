@@ -573,6 +573,29 @@ def _extract_post_story(desktop_html: str) -> Optional[dict]:
     return None
 
 
+def _text_card(story: dict) -> Optional[dict]:
+    """Data to draw a "text on a background" post, which has no image file."""
+    if story.get("attachments"):
+        return None
+    content = story
+    # The full style sits in the message section; outer levels hold only a stub.
+    for key in ("content", "message"):
+        content = ((content.get("comet_sections") or {}).get(key) or {}).get("story") or {}
+    style = content.get("text_format_metadata") or {}
+    text = (content.get("message") or {}).get("text")
+    background_url = (style.get("background_image") or {}).get("uri")
+    color = style.get("background_color")
+    # Gradient backgrounds are not drawn.
+    if not text or not (background_url or (color and not style.get("background_gradient_color"))):
+        return None
+    return {
+        "text": text,
+        "background_url": background_url,
+        "background_color": color or "FF000000",
+        "text_color": style.get("color") or "FFFFFFFF",
+    }
+
+
 def _album_token(desktop_html: str) -> Optional[str]:
     story = _extract_post_story(desktop_html) or {}
     for item in story.get("attachments") or []:
@@ -695,6 +718,7 @@ def _extract_post_data(
         "profile_pic_url": _extract_profile_pic(soup),
         "description": _resolve_description(og_desc, desktop_html),
         "images": images[:shown_count],
+        "text_card": None if story is None else _text_card(story),
         "extra_images": _remaining_image_count(
             overlay,
             max(len(images), total_attached),

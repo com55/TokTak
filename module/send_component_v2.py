@@ -13,6 +13,7 @@ import discord
 
 from module.facebook_image import FACEBOOK_CDN_HEADERS, get_facebook_post_image, _is_login_walled
 from .component_v2 import ComponentV2Builder
+from .text_card import render
 from .image_store import (
     FILES_PER_MESSAGE,
     cached_url,
@@ -232,6 +233,30 @@ async def _prepare_images(
     return gallery_urls, attached, attached_keys
 
 
+async def _render_text_card(
+    session: aiohttp.ClientSession,
+    card: dict,
+) -> bytes | None:
+    """Draws a text-on-background post. None means: show the post as text only."""
+    try:
+        background = None
+        if url := card["background_url"]:
+            url = html.unescape(url).strip()
+            parsed = urlparse(url)
+            if parsed.scheme != "https" or not (parsed.hostname or "").endswith(".fbcdn.net"):
+                logger.warning("Unexpected text card background host")
+                return None
+            background, _ = await download_image(session, url, FACEBOOK_CDN_HEADERS)
+            if not background:
+                return None
+        return await asyncio.to_thread(
+            render, card["text"], background, card["background_color"], card["text_color"]
+        )
+    except Exception:
+        logger.warning("Could not draw the text card", exc_info=True)
+        return None
+
+
 async def _remember_attachments(
     response: aiohttp.ClientResponse,
     db: aiosqlite.Connection,
@@ -337,6 +362,14 @@ async def send_facebook_image(
         )
         return False, 400, "Failed to download any images."
     shown_urls = [url for url in gallery_urls if url]
+    # Images that could not be shown are still counted on the button.
+    remaining_images = (post_data.get("extra_images") or 0) + len(image_urls) - len(shown_urls)
+
+    text_card = post_data.get("text_card")
+    if text_card and not image_urls:
+        if card := await _render_text_card(session, text_card):
+            downloaded_files = [("card.png", card)]
+            shown_urls = ["attachment://card.png"]
 
     logger.info(
         "Sending Facebook image post: url=%s images=%s attached=%s desc_len=%s total_text=%s",
@@ -366,8 +399,6 @@ async def send_facebook_image(
                 gallery.media(url.split("?")[0])
             gallery.end_gallery()
 
-    # Images that could not be shown are still counted on the button.
-    remaining_images = (post_data.get("extra_images") or 0) + len(image_urls) - len(shown_urls)
     action_row = container.action_row()
     if remaining_images > 0:
         image_word = "image" if remaining_images == 1 else "images"

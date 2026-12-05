@@ -13,6 +13,11 @@ cd TokTak
 pip install -r requirements.txt
 ```
 
+โพสต์ข้อความบนพื้นหลังจะถูกวาดเป็นรูป ถ้าต้องการให้อีโมจิแสดงในรูป ต้องติดตั้งฟอนต์ (Debian/Ubuntu):
+```bash
+sudo apt install fonts-noto-color-emoji
+```
+
 3. สร้างไฟล์ `.env` และใส่โทเคนของบอท:
 ```
 TOKEN=your_discord_bot_token
@@ -40,5 +45,6 @@ python main.py
 - `ไอเชี่ยนี่ลืมเปลี่ยนภาษา` - เมนูคลิกขวาที่ข้อความเพื่อแปลงข้อความที่พิมพ์ผิดภาษา
 
 ## Credits
+- [Noto Sans Thai Looped](https://github.com/notofonts/thai) (SIL Open Font License, ดู `assets/fonts/OFL.txt`)
 - [tnktok.com & tfxktok.com](https://github.com/okdargy/fxtiktok)
 - [WebMedia API](https://github.com/devfemibadmus/webmedia)
