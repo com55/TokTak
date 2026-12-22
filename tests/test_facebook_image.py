@@ -54,6 +54,43 @@ class AttachedImagesTest(unittest.TestCase):
         self.assertEqual(extract({"attachments": []}, og_image=cover)["images"], [])
 
 
+class DescriptionTest(unittest.TestCase):
+    BIO = 'Example Page. 1,234 followers · 56 talking about this. "A page bio...'
+    STRANGER = "Text of some unrelated post that the page also carries"
+
+    @staticmethod
+    def node(caption, **extra):
+        content = {"comet_sections": {}}
+        if caption:
+            content["comet_sections"]["message"] = {"story": {"message": {"text": caption}}}
+        return {"attachments": [single(401)], "comet_sections": {"content": {"story": content}}, **extra}
+
+    def describe(self, node, og_desc):
+        stranger = json.dumps({"text": self.STRANGER})
+        html = page(node) + f'<script type="application/json">{stranger}</script>'
+        return f._resolve_description("Example Page", og_desc, html)
+
+    def test_post_without_caption_has_no_description(self):
+        self.assertIsNone(self.describe(self.node(None), self.BIO))
+
+    def test_caption_comes_from_the_post(self):
+        self.assertEqual(self.describe(self.node("Line one\n\nLine two"), "Line one Line..."),
+                         "Line one\n\nLine two")
+
+    def test_page_bio_is_dropped_when_the_page_has_no_post_data(self):
+        html = "<html></html>"
+        self.assertIsNone(f._resolve_description("Example Page", self.BIO, html))
+        self.assertIsNone(f._resolve_description("Example Page", self.BIO, None))
+
+    def test_caption_without_post_data_is_kept(self):
+        self.assertEqual(f._resolve_description("Example Page", "A short caption", None),
+                         "A short caption")
+
+    def test_share_without_own_caption_keeps_the_preview_text(self):
+        node = self.node(None, attached_story={"attachments": []})
+        self.assertEqual(self.describe(node, "Shared text"), "Shared text")
+
+
 class AlbumPageTest(unittest.TestCase):
     def test_reads_album_photos_in_order(self):
         edges = [{"node": {"image": {"uri": f"https://scontent.example/{i}_1_n.jpg"}}} for i in range(3)]

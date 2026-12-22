@@ -488,10 +488,31 @@ def _pick_post_text(candidates: List[str], og_desc: Optional[str]) -> Optional[s
     return candidates[0]
 
 
+def _is_page_bio(og_title: Optional[str], og_desc: Optional[str]) -> bool:
+    """A post without a caption gets the page's follower counts and bio as og:description."""
+    title = _clean_owner(og_title)
+    if not title or not og_desc:
+        return False
+    pattern = rf"{re.escape(title)}\. [\d.,]+[KM]? (?:followers|likes) "
+    return re.match(pattern, og_desc) is not None
+
+
 def _resolve_description(
+    og_title: Optional[str],
     og_desc: Optional[str],
     desktop_html: Optional[str],
 ) -> Optional[str]:
+    node = _post_node(desktop_html) if desktop_html else None
+    content = _content_story(node) if node else {}
+    if content:
+        caption = _message_text(content)
+        # A share without its own caption still takes the text from the page below.
+        if caption or not node.get("attached_story"):
+            return caption
+
+    if _is_page_bio(og_title, og_desc):
+        return None
+
     if desktop_html:
         full_text = _pick_post_text(_extract_text_candidates(desktop_html), og_desc)
         if full_text:
@@ -561,28 +582,40 @@ def _json_blobs(page_html: str, marker: str):
             continue
 
 
-def _extract_post_story(desktop_html: str) -> Optional[dict]:
-    """The linked post's own story, or the shared story when it holds the photos."""
+def _post_node(desktop_html: str) -> Optional[dict]:
     for data in _json_blobs(desktop_html, '"node_v2"'):
         node = _find_post_node(data)
-        if not node:
-            continue
-        if not _attachment_photos(node)[0] and node.get("attached_story"):
-            return node["attached_story"]
-        return node
+        if node:
+            return node
     return None
+
+
+def _extract_post_story(desktop_html: str) -> Optional[dict]:
+    """The linked post's own story, or the shared story when it holds the photos."""
+    node = _post_node(desktop_html)
+    if node and not _attachment_photos(node)[0] and node.get("attached_story"):
+        return node["attached_story"]
+    return node
+
+
+def _content_story(story: dict) -> dict:
+    return ((story.get("comet_sections") or {}).get("content") or {}).get("story") or {}
+
+
+def _message_text(content: dict) -> Optional[str]:
+    # The full text and its style sit in the message section; outer levels hold only a stub.
+    section = (content.get("comet_sections") or {}).get("message") or {}
+    return ((section.get("story") or {}).get("message") or {}).get("text")
 
 
 def _text_card(story: dict) -> Optional[dict]:
     """Data to draw a "text on a background" post, which has no image file."""
     if story.get("attachments"):
         return None
-    content = story
-    # The full style sits in the message section; outer levels hold only a stub.
-    for key in ("content", "message"):
-        content = ((content.get("comet_sections") or {}).get(key) or {}).get("story") or {}
-    style = content.get("text_format_metadata") or {}
-    text = (content.get("message") or {}).get("text")
+    content = _content_story(story)
+    section = (content.get("comet_sections") or {}).get("message") or {}
+    style = (section.get("story") or {}).get("text_format_metadata") or {}
+    text = _message_text(content)
     background_url = (style.get("background_image") or {}).get("uri")
     color = style.get("background_color")
     # Gradient backgrounds are not drawn.
@@ -716,7 +749,7 @@ def _extract_post_data(
         "post_owner": post_owner,
         "post_author": post_author,
         "profile_pic_url": _extract_profile_pic(soup),
-        "description": _resolve_description(og_desc, desktop_html),
+        "description": _resolve_description(og_title, og_desc, desktop_html),
         "images": images[:shown_count],
         "text_card": None if story is None else _text_card(story),
         "extra_images": _remaining_image_count(
