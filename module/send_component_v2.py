@@ -386,7 +386,8 @@ async def send_facebook_image(
     container.text(title_text)
     if author_text:
         container.text(f"-# {author_text}")
-    container.text(description_text)
+    if description_text:
+        container.text(description_text)
 
     if shown_urls:
         container.separator()
